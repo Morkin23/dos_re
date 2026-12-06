@@ -452,3 +452,72 @@ def test_long_lived_region_collapses_contextual_targets_and_materializes_handoff
         "id": "authored:gameplay-region/vmless",
         "digest": "region-adapter-v1",
     }
+
+
+def _region_plan(restore_reentry: bool):
+    region_id = "region:gameplay"
+    entry_target, exit_target = "point:start-gameplay", "point:return-menu"
+    coverage = ProgramCoverage(
+        roots=(ROOT,),
+        reachable=frozenset({ROOT, A, B, region_id, entry_target, exit_target}),
+        evidence_identity="test-region-coverage-v1",
+        edges=(
+            ProgramEdge(A, entry_target, "region-entry", "manual"),
+            ProgramEdge(entry_target, region_id, "handoff", "manual"),
+            ProgramEdge(region_id, exit_target, "region-exit", "manual"),
+        ),
+    )
+    contract = ExecutionRegionContract(
+        region_id=region_id,
+        carrier_id=NATIVE_STATE_CARRIER,
+        state_ownership=RegionStateOwnership.SHARED_DOS_MEMORY,
+        entries=(RegionEntryPoint("start", entry_target),),
+        exits=(RegionExitPoint("complete", exit_target),),
+        covered_targets=frozenset({A}),
+        replay_boundaries=frozenset({"game-tick"}),
+        verification=_region_verification(exit_target),
+        restore_reentry=restore_reentry,
+    )
+    island = ImplementationEntry(
+        ImplementationDescriptor(
+            implementation_id="authored:gameplay-region",
+            targets=frozenset({region_id, entry_target, exit_target}),
+            origin=ImplementationOrigin.AUTHORED,
+            category=OverrideCategory.FAITHFUL,
+            recovery_level=RecoveryLevel.AUTHORED_NATIVE,
+            evidence_grade=EvidenceGrade.REPLAY_CORPUS,
+            execution_carrier=NATIVE_STATE_CARRIER,
+            region_id=region_id,
+            region_contract=contract,
+            implementation_digest="authored-gameplay-region-v1",
+        ),
+        region_adapters=(RegionAdapter(
+            "authored:gameplay-region/vmless", GENERATED_VMLESS_CARRIER, NATIVE_STATE_CARRIER,
+            lambda runtime, binding: None, "region-adapter-v1",
+        ),),
+    )
+    config = profile_configuration(
+        "development", program_identity=ROOT, provider_preference=("baseline:vmless",),
+        selected_overrides=(island.descriptor.implementation_id,),
+    )
+    return plan_execution(config, coverage, ImplementationCatalog((
+        ImplementationEntry(replace(
+            _provider("baseline:vmless", GENERATED_VMLESS_CARRIER, RecoveryLevel.GENERATED_VMLESS).descriptor,
+            targets=coverage.reachable,
+        )),
+        island,
+    )))
+
+
+def test_restore_reentry_is_resolved_digested_and_materialized(tmp_path) -> None:
+    from dos_re.execution import execution_composition_digest
+
+    plain, reentrant = _region_plan(False), _region_plan(True)
+    assert plain.regions[0].restore_reentry is False
+    assert reentrant.regions[0].restore_reentry is True
+    assert plain.plan_digest != reentrant.plan_digest
+    assert execution_composition_digest(plain) != execution_composition_digest(reentrant)
+    payload = load_materialized_plan(
+        write_materialized_plan(reentrant, tmp_path / "execution_plan.json")
+    )
+    assert payload["regions"]["region:gameplay"]["restore_reentry"] is True

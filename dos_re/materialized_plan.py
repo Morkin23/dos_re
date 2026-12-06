@@ -87,6 +87,7 @@ def materialized_plan_payload(plan: "ExecutionPlan") -> dict[str, Any]:
                     for binding in item.suppressed_bindings
                 },
                 "replay_boundaries": list(item.replay_boundaries),
+                "restore_reentry": item.restore_reentry,
             }
             for item in plan.regions
         },

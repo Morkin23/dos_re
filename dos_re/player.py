@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 
 from dos_re.dos import ConsoleInputWouldBlock
+from dos_re.regions import RegionHandoff
 from dos_re.execution import (
     BootstrapArtifact,
     ClosurePolicy,
@@ -272,23 +273,51 @@ def _accumulate_fixed_step_time(
     return min(period * 2.0, accumulator + max(0.0, elapsed))
 
 
-def run_frame_steps(cpu, steps: int) -> int:
+def run_frame_steps(cpu, steps: int, regions=None) -> int:
     """Run one live frame of ``steps`` dispatches.
 
     Publishes ``cpu.instruction_deadline`` = current count + ``steps`` (the
     frame's guest-instruction budget) for implementations that wait across
     a boundary, and ends the frame early when one parks at it.  Without a
-    parking implementation this is exactly ``cpu.run(steps)``, which is what
-    runs when no resume point is bound (other carriers keep their own run).
+    parking implementation or execution region this is exactly
+    ``cpu.run(steps)``, which is what runs when no resume point is bound
+    (other carriers keep their own run).
+
+    ``regions`` is the runtime's :class:`~dos_re.regions.RegionDispatcher`
+    (``runtime.execution_regions``) when the plan selected an execution
+    region.  A hook that hands off (``RegionHandoff``) makes the region own
+    control; while it is active the frame advances the session instead of
+    stepping the CPU, and a yielded boundary ends the frame.  Once a region
+    owned control in a frame, the frame's budget is the guest-instruction
+    deadline (a session accounts many instructions per advance), so after an
+    exit the surrounding code runs exactly up to it.  A region interrupted by
+    a state restore is re-entered first
+    (``RegionDispatcher.reenter_after_restore``).
     """
-    if not getattr(cpu, "hook_resume_owner", None):
+    if regions is not None:
+        regions.reenter_after_restore()
+    elif not getattr(cpu, "hook_resume_owner", None):
         return cpu.run(steps)
-    cpu.instruction_deadline = cpu.instruction_count + steps
+    cpu.instruction_deadline = deadline = cpu.instruction_count + steps
     cpu.parked = False
     done = 0
+    region_frame = False                 # a region owned control during this frame
     try:
         while done < steps and not cpu.halted:
-            cpu.step()
+            if region_frame and cpu.instruction_count >= deadline:
+                break                    # after a region exit: the frame's budget is guest instructions
+            if regions is not None and regions.active:
+                region_frame = True
+                progress = regions.advance()
+                done += 1
+                if progress.boundary_id:
+                    break                    # the region ran to the frame's boundary
+                continue                     # exited: the surrounding carrier continues
+            try:
+                cpu.step()
+            except RegionHandoff:
+                _require_region_owner(regions)
+                region_frame = True
             done += 1
             if cpu.parked:
                 break
@@ -296,6 +325,15 @@ def run_frame_steps(cpu, steps: int) -> int:
         cpu.instruction_deadline = None
         cpu.parked = False
     return done
+
+
+def _require_region_owner(regions) -> None:
+    """A hook handed off: the dispatcher must now own an active session."""
+    if regions is None or not regions.active:
+        raise RuntimeError(
+            "a hook handed control to an execution region, but the frame driver "
+            "has no active region dispatcher (runtime.execution_regions)"
+        )
 
 
 class GameFrontend:
@@ -589,7 +627,7 @@ class GameFrontend:
 
         for _ in range(max(0, args.timer_irqs_per_frame)):
             deliver_interrupt(rt, 0x08)
-        run_frame_steps(rt.cpu, args.steps_per_frame)
+        run_frame_steps(rt.cpu, args.steps_per_frame, getattr(rt, "execution_regions", None))
 
     def replay_point_coordinate(
         self,
@@ -627,6 +665,9 @@ class GameFrontend:
                 f"unsupported real-mode replay coordinate: {coordinate.schema_id!r}")
         from dos_re.interrupts import deliver_interrupt
 
+        regions = getattr(rt, "execution_regions", None)
+        if regions is not None:
+            regions.reenter_after_restore()
         for _ in range(max(0, args.timer_irqs_per_frame)):
             deliver_interrupt(rt, 0x08)
         target = int(coordinate.value)
@@ -638,7 +679,22 @@ class GameFrontend:
         cpu.instruction_deadline = target
         try:
             while cpu.instruction_count < target:
-                cpu.step()
+                if regions is not None and regions.active:
+                    # the region owns control: it runs to the deadline (or
+                    # parks at it) and yields, or exits to its continuation
+                    before = cpu.instruction_count
+                    progress = regions.advance()
+                    if (progress.boundary_id and cpu.instruction_count == before
+                            and cpu.instruction_count < target):
+                        raise ReplayError(
+                            f"execution region {regions.active_region_id!r} yielded "
+                            f"{progress.boundary_id!r} without progress before replay "
+                            f"point {coordinate.point.ordinal}")
+                else:
+                    try:
+                        cpu.step()
+                    except RegionHandoff:
+                        _require_region_owner(regions)
                 if cpu.instruction_count > target:
                     raise ReplayError(
                         f"implementation crossed replay point "
@@ -800,6 +856,12 @@ class GameFrontend:
         return capture_runtime_continuation(rt, event_cursor=event_cursor)
 
     def apply_replay_state(self, rt, state) -> None:
+        # a restored machine replaces every continuation: drop the transient
+        # region session first (RegionDispatcher.reset); a region declaring
+        # restore re-entry is rebuilt from the restored image at the next frame
+        regions = getattr(rt, "execution_regions", None)
+        if regions is not None:
+            regions.reset()
         apply_runtime_continuation(rt, state)
 
     def materialize_replay_profile_base(

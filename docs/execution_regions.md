@@ -86,6 +86,35 @@ handoffs, and excessive same-frame transfers fail loudly. The generic runtime
 does not know registers, stacks, DOS layouts, native objects, game timing, or
 presentation rules; those belong to the carrier-to-region adapter.
 
+The real-mode frame drivers in `dos_re/player.py` implement this loop for
+regions hosted by the interpreted CPU:
+
+- `GameFrontend.advance_replay_frame` delivers the frame's timer interrupts on
+  the CPU (an active region is parked at its yield point; the handler runs to
+  its IRET through ordinary bindings), publishes the replay point as
+  `cpu.instruction_deadline`, and then steps the CPU while no region is
+  active, catching `RegionHandoff`, or calls `RegionDispatcher.advance()`
+  while one is. A session that crosses the point, or yields before it without
+  progress, fails the replay.
+- `run_frame_steps(cpu, steps, regions)` (used by `advance_frame`) does the
+  same for live frames; a yielded boundary ends the frame, and once a region
+  owned control in a frame its budget is the guest-instruction deadline.
+- A hook that hands off without a dispatcher fails loudly.
+
+### Re-entry after a state restore
+
+A restore replaces every continuation, so `GameFrontend.apply_replay_state`
+calls `RegionDispatcher.reset()` first. A shared-DOS-memory region may declare
+`restore_reentry=True` on its contract (the contract rejects it for the
+native-state modes). Its adapter then registers a probe with
+`RegionDispatcher.register_reentry(binding, probe)` during activation. After a
+reset or a fresh registration (a runtime may be bound and then receive a
+restored state), the next frame driver call runs
+`reenter_after_restore()`: the probe inspects the restored image and returns a
+`RegionReentry` (declared entry ID and a session continuing that activation)
+or `None`. At most one region may claim a machine. The plan digest,
+composition digest, and materialized plan record the declaration.
+
 Function hooks remain appropriate for small replacements. A long-lived region
 is appropriate once the subsystem has coherent lifecycle and state ownership.
 The two use the same catalog and plan; regions are not a second hook registry.

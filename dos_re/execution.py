@@ -193,10 +193,19 @@ class ExecutionRegionContract:
     state_inputs: tuple[str, ...] = ()
     state_outputs: tuple[str, ...] = ()
     verification: RegionVerificationContract | None = None
+    #: a restored machine may be inside an activation: the region's adapter
+    #: registers a re-entry probe (RegionDispatcher.register_reentry) that
+    #: rebuilds the session from the restored image.  Shared DOS memory only.
+    restore_reentry: bool = False
 
     def __post_init__(self) -> None:
         if not self.region_id or not self.carrier_id:
             raise ValueError("region and carrier IDs must not be empty")
+        if self.restore_reentry and self.state_ownership is not RegionStateOwnership.SHARED_DOS_MEMORY:
+            raise ValueError(
+                "restore re-entry requires shared DOS memory: only then does the "
+                "restored image hold the whole region continuation"
+            )
         if not self.entries:
             raise ValueError("execution regions require at least one entry")
         if not self.exits:
@@ -985,6 +994,7 @@ class ResolvedExecutionRegion:
     suppressed_bindings: tuple[PlanBinding, ...]
     replay_boundaries: tuple[str, ...]
     verification: RegionVerificationContract | None = None
+    restore_reentry: bool = False
 
 
 @dataclass(frozen=True)
@@ -1675,6 +1685,10 @@ def _plan_digest(
                         "verification": region_verification_payload(
                             item.region_contract.verification
                         ),
+                        **(
+                            {"restore_reentry": True}
+                            if item.region_contract.restore_reentry else {}
+                        ),
                     }
                 ),
             }
@@ -1758,6 +1772,10 @@ def execution_composition_digest(plan: ExecutionPlan) -> str:
                         ),
                         "verification": region_verification_payload(
                             item.region_contract.verification
+                        ),
+                        **(
+                            {"restore_reentry": True}
+                            if item.region_contract.restore_reentry else {}
                         ),
                     }
                 ),
@@ -2248,6 +2266,7 @@ def plan_execution(
             suppressed_bindings=suppressed,
             replay_boundaries=tuple(sorted(contract.replay_boundaries)),
             verification=contract.verification,
+            restore_reentry=contract.restore_reentry,
         ))
     region_items = tuple(sorted(
         resolved_regions, key=lambda item: item.region_id
