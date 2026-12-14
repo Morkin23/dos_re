@@ -220,10 +220,16 @@ class CPU8086:
     # ``hook_resume_owner`` maps declared resume points to their owner; both
     # are filled by ``execution.bind_plan_implementations``.  ``parked`` is
     # set by a step whose hook parked; the frame driver clears it.
+    # ``interrupt_returns`` holds (cs, ip, sp) of every interrupt being
+    # delivered by ``interrupts.deliver_interrupt`` (innermost last): the
+    # interrupted point and the SP after its IRET.  A hook that leaves CS:IP
+    # and SP exactly there has returned from the interrupt -- also into a
+    # parked resume point of another implementation.
     instruction_deadline: int | None = None
     hook_owner: dict[tuple[int, int], str] = field(default_factory=dict)
     hook_resume_owner: dict[tuple[int, int], str] = field(default_factory=dict)
     parked: bool = False
+    interrupt_returns: list[tuple[int, int, int]] = field(default_factory=list)
 
     def addr(self) -> tuple[int, int]:
         return self.s.cs & 0xFFFF, self.s.ip & 0xFFFF
@@ -683,13 +689,20 @@ class CPU8086:
         behind on entry (live frames only: a replay driver rejects any count
         past its point).  Anything else would hand the interpreter an
         internal instruction of a replaced function (an undeclared fallback)
-        or stop before the boundary the oracle stops at.  Hooks that no plan
-        implementation owns (framework/BIOS stubs, e.g. an interrupt return
-        into the parked point) are not checked.
+        or stop before the boundary the oracle stops at.  Not a stop, so not
+        checked: a hook that no plan implementation owns (framework/BIOS stubs,
+        e.g. the default INT 08h handler returning into the parked point), and
+        any hook that RETURNED from an interrupt being delivered -- CS:IP and SP
+        are exactly the interrupted point and the SP after its IRET
+        (``interrupt_returns``), e.g. a selected replacement of the game's own
+        timer ISR whose IRET returns into the parked point.
         """
         where = (self.s.cs & 0xFFFF, self.s.ip & 0xFFFF)
         owner = self.hook_resume_owner.get(where)
         if owner is None:
+            return
+        returns = self.interrupt_returns
+        if returns and (where[0], where[1], self.s.sp & 0xFFFF) in returns:
             return
         caller = self.hook_owner.get(hook_key)
         if caller is None:

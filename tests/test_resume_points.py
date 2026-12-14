@@ -323,3 +323,48 @@ def test_unowned_stub_may_return_to_a_parked_resume_point():
     rt.cpu.s.cs, rt.cpu.s.ip = 0xF000, 0xFF53
     rt.cpu.step()
     assert (rt.cpu.s.cs, rt.cpu.s.ip) == (WAIT_CS, 0x000C) and rt.cpu.parked is False
+
+
+def _owned_isr(rt, *, unwind=True):
+    """The toy INT 08h handler (inc tick / iret) replaced by a selected plan
+    implementation ``toy.isr`` (e.g. a port's replacement of the game's own ISR)."""
+    def isr(cpu):
+        s, mem = cpu.s, cpu.mem
+        old = mem.rw(s.ds, TICK)
+        mem.ww(s.ds, TICK, (old + 1) & 0xFFFF)
+        cpu.set_incdec_flags(old, (old + 1) & 0xFFFF, 16, dec=False)
+        ip, cs, flags = (mem.rw(s.ss, (s.sp + k) & 0xFFFF) for k in (0, 2, 4))
+        s.cs, s.ip = cs, ip
+        if unwind:
+            s.sp, s.flags = (s.sp + 6) & 0xFFFF, flags
+        cpu.call_depth = max(0, cpu.call_depth - 1)
+        cpu.instruction_count += 2
+    isr.owns_time = True
+    rt.cpu.replacement_hooks[(ISR_CS, 0)] = isr
+    rt.cpu.hook_owner[(ISR_CS, 0)] = "toy.isr"
+    return rt
+
+
+@pytest.mark.parametrize("phase", range(4))
+def test_owned_isr_may_return_into_a_parked_resume_point(phase):
+    """A selected replacement of the interrupt handler itself: its IRET
+    returns into the point another implementation parked at -- a completed
+    interrupt, not a park; the replay equals the interpreter."""
+    targets = [2 + 1 + 3 + 4 * 5 + phase, 2 + 1 + 3 + 4 * 5 + phase + 40, 400]
+    oracle = _replay(_machine(), targets)
+    rt = _owned_isr(_bound_machine())
+    candidate = _replay(rt, targets)
+    for n, (o, c) in enumerate(zip(oracle, candidate)):
+        assert o == c, f"boundary {n + 1}"
+    assert rt.cpu.interrupt_returns == []
+
+
+def test_owned_isr_stopping_at_a_parked_point_without_returning_fails_loud():
+    """Same address, but the interrupt frame is still on the stack: a stop at
+    another owner's resume point."""
+    rt = _owned_isr(_bound_machine())
+    _replay(rt, [2 + 1 + 3 + 4 * 5])                 # parked in the poll loop
+    _owned_isr(rt, unwind=False)
+    with pytest.raises(HookParkError, match="'toy.isr'.*owned by 'toy.wait'"):
+        _replay(rt, [400])
+    assert rt.cpu.interrupt_returns == []

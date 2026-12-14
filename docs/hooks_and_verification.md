@@ -174,11 +174,17 @@ its declared continuation, or stops at the deadline with CS:IP on one of its
 own resume points and the complete machine state the original has at that
 instruction count. The CPU validates every stop at a resume point
 (`HookParkError`: not the owner, no deadline, before the deadline); a replay
-driver additionally rejects any count past its point. Hooks no plan
-implementation owns -- framework or BIOS stubs such as a default interrupt
-handler whose IRET returns into the parked point -- are not checked. The interrupt is then
-delivered exactly as for the original and returns to the resume point, where
-the hook continues.
+driver additionally rejects any count past its point. A return is not a
+stop, so two cases are not checked: hooks no plan implementation owns --
+framework or BIOS stubs such as a default interrupt handler whose IRET returns
+into the parked point -- and any hook that returns from an interrupt delivered
+by `interrupts.deliver_interrupt`, i.e. leaves CS:IP and SP exactly at the
+interrupted point and the SP after its IRET (`cpu.interrupt_returns`). The
+second case is a selected replacement of the program's own interrupt handler
+(e.g. its timer ISR) running at the boundary while another implementation is
+parked; the same address with the interrupt frame still on the stack is a stop
+and fails loud. The interrupt is then delivered exactly as for the original and
+returns to the resume point, where the parked hook continues.
 
 The parked state is entirely guest-visible, so boundary caches, snapshots and
 restore are unchanged: restoring a boundary inside the wait and stepping

@@ -55,12 +55,19 @@ def deliver_interrupt(rt: Runtime, num: int, *, max_steps: int = 200_000) -> boo
     cpu.set_flag(TF, False)
     cpu.s.cs, cpu.s.ip = seg & 0xFFFF, off & 0xFFFF
 
+    # the return of this delivery: a (replacement) handler that ends exactly
+    # here has completed, not parked (CPU8086._check_hook_park)
+    returns = cpu.interrupt_returns
+    returns.append((ret_cs, ret_ip, sp0))
     steps = 0
-    while not (cpu.s.sp == sp0 and cpu.addr() == (ret_cs, ret_ip)):
-        cpu.step()
-        steps += 1
-        if steps > max_steps:
-            raise RuntimeError(f"INT {num:02X}h handler did not return (cs:ip={cpu.s.cs:04X}:{cpu.s.ip:04X})")
+    try:
+        while not (cpu.s.sp == sp0 and cpu.addr() == (ret_cs, ret_ip)):
+            cpu.step()
+            steps += 1
+            if steps > max_steps:
+                raise RuntimeError(f"INT {num:02X}h handler did not return (cs:ip={cpu.s.cs:04X}:{cpu.s.ip:04X})")
+    finally:
+        returns.pop()
     return True
 
 
