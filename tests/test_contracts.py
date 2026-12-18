@@ -55,6 +55,53 @@ def test_compose_effects_interprocedural():
     assert not notes.get("1010:0000") and not notes.get("1010:0100")
 
 
+#: a call cycle: 1010:0000 calls 0100, which calls 0000 back
+CYC_A = "E8 FD 00"     "89 C1"        "C3"        # call 0100; mov cx,ax; ret
+CYC_B = "B8 05 00"     "E8 FA FE"     "C3"        # mov ax,5; call 0000; ret
+#: 1010:0200 calls into the cycle
+CYC_CALLER = "E8 FD FD"  "89 C2"      "C3"        # call 0000; mov dx,ax; ret
+
+
+def test_call_cycle_composes_like_self_recursion():
+    ir = _ir({"1010:0000": CYC_A, "1010:0100": CYC_B, "1010:0200": CYC_CALLER})
+    scans, _ = build_scans(ir)
+    effects, _, notes = compose_effects(ir, scans)
+    for key in ("1010:0000", "1010:0100"):
+        assert notes[key] == ["mutually-recursive"]
+    assert not notes.get("1010:0200")
+    # composed against the conservative seed: an over-approximation
+    assert "cx" in effects["1010:0000"][1] and "ax" in effects["1010:0100"][1]
+    assert {"cx", "dx"} <= effects["1010:0200"][1]
+    census = infer_contracts(ir)["functions"]
+    for key in ("1010:0000", "1010:0100", "1010:0200"):
+        assert not [r for r in census[key]["refusals"]
+                    if r["reason"] == "unresolved-call-composition"], key
+
+
+def test_call_cycle_with_an_unresolved_callee_still_refuses():
+    # 0100 also calls 0300, a record that cannot be scanned
+    b = "E8 FD 01"  "E8 FA FE"  "C3"                 # call 0300; call 0000; ret
+    ir = _ir({"1010:0000": CYC_A, "1010:0100": b, "1010:0200": CYC_CALLER,
+              "1010:0300": "C3"})
+    ir["functions"]["1010:0300"]["liftable"] = False
+    scans, skipped = build_scans(ir)
+    assert "1010:0300" in skipped
+    _, _, notes = compose_effects(ir, scans)
+    for key in ("1010:0000", "1010:0100", "1010:0200"):
+        assert "conservative-composition" in notes[key], key
+        assert "mutually-recursive" not in notes[key]
+    census = infer_contracts(ir)["functions"]
+    assert any(r["reason"] == "unresolved-call-composition"
+               for r in census["1010:0200"]["refusals"])
+
+
+def test_self_recursion_note_unchanged():
+    ir = _ir({"1010:0000": "E8 FD FF C3"})            # call 0000; ret
+    scans, _ = build_scans(ir)
+    _, _, notes = compose_effects(ir, scans)
+    assert notes["1010:0000"] == ["self-recursive"]
+
+
 def test_observed_returns_narrow_to_caller_use():
     ir = _ir({"1010:0000": CALLER, "1010:0100": CALLEE})
     scans, _ = build_scans(ir)
