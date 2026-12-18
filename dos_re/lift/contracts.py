@@ -260,6 +260,54 @@ def _call_sites(scan, cs: int):
     return sites
 
 
+def _call_sccs(scans: dict, done) -> list[list[str]]:
+    """Strongly connected components of the direct-call graph over the keys
+    of ``scans`` not in ``done``, callees before callers (Tarjan, iterative,
+    roots and successors in sorted order: deterministic).  Each component's
+    keys are sorted."""
+    keys = sorted(k for k in scans if k not in done)
+    rest = frozenset(keys)
+    succ = {k: sorted({t for _, _, t in
+                       _call_sites(scans[k], int(k.split(":")[0], 16))
+                       if t in rest}) for k in keys}
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    out: list[list[str]] = []
+    for root in keys:
+        if root in index:
+            continue
+        work = [(root, 0)]
+        while work:
+            k, i = work.pop()
+            if i == 0:
+                index[k] = low[k] = len(index)
+                stack.append(k)
+                on_stack.add(k)
+            if i < len(succ[k]):
+                work.append((k, i + 1))
+                t = succ[k][i]
+                if t not in index:
+                    work.append((t, 0))
+                elif t in on_stack:
+                    low[k] = min(low[k], index[t])
+                continue
+            if low[k] == index[k]:
+                comp = []
+                while True:
+                    m = stack.pop()
+                    on_stack.discard(m)
+                    comp.append(m)
+                    if m == k:
+                        break
+                out.append(sorted(comp))
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[k])
+    return out
+
+
 def compose_effects(ir: dict, scans: dict, *,
                     widen_full: frozenset = frozenset()) -> tuple[dict, dict,
                                                                   dict]:
@@ -275,7 +323,8 @@ def compose_effects(ir: dict, scans: dict, *,
     Returns ``(effects, reports, notes)``: ``effects[key] = (inputs,
     outputs)`` frozensets, ``reports[key]`` the underlying
     :class:`~dos_re.lift.cpuless.AbiReport`, and ``notes[key]`` composition
-    caveats ("self-recursive", "conservative-composition", "dead-call-stub",
+    caveats ("self-recursive", "mutually-recursive", "conservative-composition",
+    "dead-call-stub",
     "inputs-widened-observer").  A direct target absent from the IR corpus is
     a runtime-dead stub (empty effects, matching the shipped mechanical
     graph)."""
@@ -338,8 +387,49 @@ def compose_effects(ir: dict, scans: dict, *,
             progress = True
         if not progress:
             break
-    # leftovers: cycles / unresolved callees -> conservative composition,
-    # loudly noted (the census turns this into a refusal).
+    # call cycles among the leftovers: strongly connected components of the
+    # direct-call graph, callees first.  A component whose every call that
+    # leaves it lands on a composed function (or a dead-call stub) composes
+    # like self-recursion: each member against the conservative inductive
+    # seed for the calls inside the component -- f(TOP) of a monotone scan,
+    # an over-approximation of the least fixed point, never under it.  A
+    # component with any other outgoing call stays a leftover below.
+    for comp in _call_sccs(scans, effects):
+        cyclic = len(comp) > 1 or any(
+            t == comp[0] for _, _, t in
+            _call_sites(scans[comp[0]], int(comp[0].split(":")[0], 16)))
+        if cyclic:
+            for key in comp:
+                effects[key] = (_CONS_READS, _CONS_WRITES)
+        composed = {}
+        for key in comp:
+            cs = int(key.split(":")[0], 16)
+            near, far = callee_maps(scans[key], cs, conservative_missing=False)
+            if near is None:
+                break
+            composed[key] = abi_scan(scans[key], callee_effects=near,
+                                     far_callee_effects=far)
+        if len(composed) != len(comp):
+            for key in comp:                          # an unresolved callee
+                effects.pop(key, None)
+            continue
+        for key in comp:
+            r = composed[key]
+            ins = r.inputs
+            if key in widen_full:
+                ins = ins | frozenset(W16) | frozenset({"ds", "es", "ss"})
+                note(key, "inputs-widened-observer")
+            effects[key] = (ins, r.outputs)
+            reports[key] = r
+            sites = _call_sites(scans[key], int(key.split(":")[0], 16))
+            if len(comp) > 1:
+                note(key, "mutually-recursive")
+            elif cyclic:
+                note(key, "self-recursive")
+            if any(t not in corpus for _, _, t in sites):
+                note(key, "dead-call-stub")
+    # leftovers: unresolved callees -> conservative composition, loudly
+    # noted (the census turns this into a refusal).
     for key, scan in sorted(scans.items()):
         if key in effects:
             continue
